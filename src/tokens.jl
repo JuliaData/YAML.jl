@@ -3,14 +3,14 @@ abstract type Token
     # span::Span
 end
 
-firstmark(token::Token) = token.span.start_mark
-lastmark(token::Token) = token.span.end_mark
+firstmark(@nospecialize(token::Token)) = (token.span::Span).start_mark
+lastmark(@nospecialize(token::Token)) = (token.span::Span).end_mark
 
 # The '%YAML' directive.
 struct DirectiveToken <: Token
     span::Span
     name::String
-    value::Union{Tuple, Nothing}
+    value::Union{Tuple{Int, Int}, Tuple{String, String}, Nothing}
 end
 
 # '---'

@@ -109,6 +109,26 @@ units = Dict("!unit/" => (constructor, suffix, node) ->
 YAML.load("speed: !unit/kmh 80", nothing, units) # Dict("speed" => ("kmh", "80"))
 ```
 
+### Compiling with JuliaC
+
+`YAML.load` and its variants can be compiled by
+[JuliaC](https://github.com/JuliaLang/JuliaC.jl) with `--trim=safe` when they are given
+a `YAML.StaticConstructor`:
+
+```julia
+data = YAML.load_file("test.yml", YAML.StaticConstructor())
+data isa Dict{String,Any} || error("expected a mapping")
+```
+
+Mappings load as `Dict{String,Any}`, or as the type passed to `StaticConstructor`. The
+default `Dict{Any,Any}` cannot be used, because hashing a key of unknown type needs dynamic
+dispatch. Custom tags, `!!binary`, and input that is not UTF-8 are not supported; see the
+docstring of `YAML.StaticConstructor` for the details. Values have type `Any`, so check them
+with `isa` before use. Writing compiles when the types of all the elements are concrete, as
+in a `Dict{String,Vector{Float64}}`, but not for a `Dict{String,Any}`. It needs Julia 1.13,
+while loading also compiles on Julia 1.12.
+
+If the build fails in `Libiconv_jll`, pin it to v1.18.0 in the environment of your program.
 
 ## Writing to YAML
 

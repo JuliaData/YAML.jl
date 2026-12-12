@@ -42,7 +42,9 @@ function show(io::IO, error::ScannerError)
 end
 
 
-function detect_encoding(input::IO)::Encoding
+detect_encoding(input::IO)::Encoding = Encoding(encoding_name(input))
+
+function encoding_name(input::IO)::String
     pos = position(input)
     start_bytes = Array{UInt8}(undef, 4)
     bytes_read = readbytes!(input, start_bytes, 4)
@@ -56,34 +58,34 @@ function detect_encoding(input::IO)::Encoding
 
     # https://yaml.org/spec/1.2/spec.html#id2771184
     if intro & 0x00ffffff == 0xbfbbef  #utf-8 bom
-        enc"UTF-8"
+        "UTF-8"
     elseif intro == 0xfffe0000  #utf-32be BOM
-        enc"UTF-32BE"
+        "UTF-32BE"
     elseif intro == 0x0000feff  #utf-32le BOM
-        enc"UTF-32LE"
+        "UTF-32LE"
     elseif intro & 0xffff == 0xfffe  #utf-16be BOM
-        enc"UTF-16BE"
+        "UTF-16BE"
     elseif intro & 0xffff == 0xfeff  #utf-16le BOM
-        enc"UTF-16LE"
+        "UTF-16LE"
     elseif intro & 0x00ffffff == 0  #ascii char in utf-32be
-        enc"UTF-32BE"
+        "UTF-32BE"
     elseif intro & 0xffffff00 == 0  #ascii char in utf-32le
-        enc"UTF-32LE"
+        "UTF-32LE"
     elseif intro & 0x00ff == 0  #ascii char in utf-16be
-        enc"UTF-16BE"
+        "UTF-16BE"
     elseif intro & 0xff00 == 0  #ascii char in utf-16le
-        enc"UTF-16LE"
+        "UTF-16LE"
     else
-        enc"UTF-8"
+        "UTF-8"
     end
 end
 
 
 # A stream type for the scanner, which is just a IO stream with scanner state.
-mutable struct TokenStream
-    input::BufferedInput
+mutable struct TokenStream{S<:IO}
+    input::BufferedInput{S}
 
-    encoding::Encoding
+    encoding::String
 
     # All tokens read.
     done::Bool
@@ -131,16 +133,21 @@ mutable struct TokenStream
     # '[', or '{' tokens.
     possible_simple_keys::Dict{UInt64,SimpleKey}
 
-    function TokenStream(stream::IO)
-        encoding = detect_encoding(stream)
-        decoded_stream = encoding == enc"UTF-8" ? stream : StringDecoder(stream, encoding)
-        tokstream = new(BufferedInput(decoded_stream),
-                        encoding, false, Queue{Token}(),
-                        1, 0, 1, 0, 0, -1,
-                        Int[], true, Dict())
+    # `input` reads as UTF-8. `encoding` names the encoding of the stream it came from.
+    function TokenStream(input::S, encoding::String) where {S<:IO}
+        tokstream = new{S}(BufferedInput(input),
+                           encoding, false, Queue{Token}(),
+                           1, 0, 1, 0, 0, -1,
+                           Int[], true, Dict{UInt64,SimpleKey}())
         fetch_stream_start(tokstream)
         tokstream
     end
+end
+
+function TokenStream(stream::IO)
+    encoding = encoding_name(stream)
+    encoding == "UTF-8" && return TokenStream(stream, encoding)
+    TokenStream(StringDecoder(stream, Encoding(encoding)), encoding)
 end
 
 
@@ -426,7 +433,7 @@ end
 function fetch_stream_start(stream::TokenStream)
     mark = get_mark(stream)
     enqueue!(stream.token_queue,
-             StreamStartToken(Span(mark, mark), string(stream.encoding)))
+             StreamStartToken(Span(mark, mark), stream.encoding))
 end
 
 
@@ -1142,7 +1149,7 @@ end
 function scan_block_scalar(stream::TokenStream, style::Char)
     folded = style == '>'
 
-    chunks = Any[]
+    chunks = String[]
     start_mark = get_mark(stream)
 
     # Scan the header.
@@ -1177,7 +1184,7 @@ function scan_block_scalar(stream::TokenStream, style::Char)
             if folded && line_break == "\n" &&
                leading_non_space && !is_s_white(peek(stream.input))
                 if isempty(breaks)
-                    push!(chunks, ' ')
+                    push!(chunks, " ")
                 end
             else
                 push!(chunks, line_break)
@@ -1196,7 +1203,7 @@ function scan_block_scalar(stream::TokenStream, style::Char)
         append!(chunks, breaks)
     end
 
-    ScalarToken(Span(start_mark, end_mark), string(chunks...), false, style)
+    ScalarToken(Span(start_mark, end_mark), join(chunks), false, style)
 end
 
 
@@ -1260,7 +1267,7 @@ end
 
 
 function scan_block_scalar_indentation(stream::TokenStream)
-    chunks = Any[]
+    chunks = String[]
     max_indent = 0
     end_mark = get_mark(stream)
     while in(peek(stream.input), " \r\n\u0085\u2028\u2029")
@@ -1280,7 +1287,7 @@ end
 
 
 function scan_block_scalar_breaks(stream::TokenStream, indent)
-    chunks = Any[]
+    chunks = String[]
     end_mark = get_mark(stream)
     while stream.column < indent && peek(stream.input) == ' '
         forwardchars!(stream)
@@ -1300,7 +1307,7 @@ end
 
 function scan_flow_scalar(stream::TokenStream, style::Char)
     double = style == '"'
-    chunks = Any[]
+    chunks = String[]
     start_mark = get_mark(stream)
     q = peek(stream.input) # quote
     forwardchars!(stream)
@@ -1313,7 +1320,7 @@ function scan_flow_scalar(stream::TokenStream, style::Char)
 
     forwardchars!(stream)
     end_mark = get_mark(stream)
-    ScalarToken(Span(start_mark, end_mark), string(chunks...), false, style)
+    ScalarToken(Span(start_mark, end_mark), join(chunks), false, style)
 end
 
 
@@ -1347,7 +1354,7 @@ const ESCAPE_CODES = Dict{Char, Int}(
 
 function scan_flow_scalar_non_spaces(stream::TokenStream, double::Bool,
                                      start_mark::Mark)
-    chunks = Any[]
+    chunks = String[]
     while true
         length = 0
         while !in(peek(stream.input, length), "\'\"\\\0 \t\r\n\u0085\u2028\u2029")
@@ -1360,16 +1367,16 @@ function scan_flow_scalar_non_spaces(stream::TokenStream, double::Bool,
 
         c = peek(stream.input)
         if !double && c == '\'' && peek(stream.input, 1) == '\''
-            push!(chunks, '\'')
+            push!(chunks, "'")
             forwardchars!(stream, 2)
         elseif (double && c == '\'') || (!double && in(c, "\"\\"))
-            push!(chunks, c)
+            push!(chunks, string(c))
             forwardchars!(stream)
         elseif double && c == '\\'
             forwardchars!(stream)
             c = peek(stream.input)
             if haskey(ESCAPE_REPLACEMENTS, c)
-                push!(chunks, ESCAPE_REPLACEMENTS[c])
+                push!(chunks, string(ESCAPE_REPLACEMENTS[c]))
                 forwardchars!(stream)
             elseif haskey(ESCAPE_CODES, c)
                 length = ESCAPE_CODES[c]
@@ -1391,7 +1398,7 @@ function scan_flow_scalar_non_spaces(stream::TokenStream, double::Bool,
                                        "found invalid Unicode character escape code",
                                        get_mark(stream)))
                 end
-                push!(chunks, Char(code))
+                push!(chunks, string(Char(code)))
                 forwardchars!(stream, length)
             elseif is_b_char(YAMLV1_1(), c)
                 scan_line_break(YAMLV1_1(), stream)
@@ -1411,7 +1418,7 @@ end
 
 function scan_flow_scalar_spaces(stream::TokenStream, double::Bool,
                                  start_mark::Mark)
-    chunks = Any[]
+    chunks = String[]
     length = 0
     while is_s_white(peek(stream.input, length))
         length += 1
@@ -1429,7 +1436,7 @@ function scan_flow_scalar_spaces(stream::TokenStream, double::Bool,
         if line_break != "\n"
             push!(chunks, line_break)
         elseif isempty(breaks)
-            push!(chunks, ' ')
+            push!(chunks, " ")
         end
         append!(chunks, breaks)
     else
@@ -1442,7 +1449,7 @@ end
 
 function scan_flow_scalar_breaks(stream::TokenStream, double::Bool,
                                  start_mark::Mark)
-    chunks = Any[]
+    chunks = String[]
     while true
         pref = prefix(stream.input, 3)
         if pref == "---" || pref == "..." &&
@@ -1471,7 +1478,7 @@ function scan_plain(stream::TokenStream)
     #   plain scalars in the flow context cannot contain ',', ':' and '?'.
     # We also keep track of the `allow_simple_key` flag here.
     # Indentation rules are loosed for the flow context.
-    chunks = Any[]
+    chunks = String[]
     start_mark = get_mark(stream)
     end_mark = start_mark
     indent = stream.indent + 1
@@ -1480,7 +1487,7 @@ function scan_plain(stream::TokenStream)
     # document separators at the beginning of the line.
     #if indent == 0:
     #    indent = 1
-    spaces = Any[]
+    spaces = String[]
     while true
         length = 0
         if peek(stream.input) == '#'
@@ -1525,13 +1532,13 @@ function scan_plain(stream::TokenStream)
         end
     end
 
-    ScalarToken(Span(start_mark, end_mark), string(chunks...), true, nothing)
+    ScalarToken(Span(start_mark, end_mark), join(chunks), true, nothing)
 end
 
 
 function scan_plain_spaces(stream::TokenStream, indent::Integer,
                            start_mark::Mark)
-    chunks = Any[]
+    chunks = String[]
     length = 0
     while peek(stream.input, length) == ' '
         length += 1
@@ -1544,27 +1551,27 @@ function scan_plain_spaces(stream::TokenStream, indent::Integer,
         line_break = scan_line_break(YAMLV1_1(), stream)
         stream.allow_simple_key = true
         if peek(stream.input) == '\uFEFF'
-            return Any[]
+            return String[]
         end
         pref = prefix(stream.input, 3)
         if pref == "---" || pref == "..." &&
             in(peek(stream.input, 3), "\0 \t\r\n\u0085\u2028\u2029")
-            return Any[]
+            return String[]
         end
 
-        breaks = Any[]
+        breaks = String[]
         while in(peek(stream.input), " \r\n\u0085\u2028\u2029")
             if peek(stream.input) == ' '
                 forwardchars!(stream)
             else
                 push!(breaks, scan_line_break(YAMLV1_1(), stream))
                 if peek(stream.input) == '\uFEFF'
-                    return Any[]
+                    return String[]
                 end
                 pref = prefix(stream.input, 3)
                 if pref == "---" || pref == "..." &&
                     in(peek(stream.input, 3), "\0 \t\r\n\u0085\u2028\u2029")
-                    return Any[]
+                    return String[]
                 end
             end
         end
@@ -1572,7 +1579,7 @@ function scan_plain_spaces(stream::TokenStream, indent::Integer,
         if line_break != "\n"
             push!(chunks, line_break)
         elseif isempty(breaks)
-            push!(chunks, ' ')
+            push!(chunks, " ")
         end
         append!(chunks, breaks)
     elseif !isempty(whitespaces)
@@ -1613,7 +1620,7 @@ end
 
 
 function scan_tag_uri(stream::TokenStream, name::String, start_mark::Mark)
-    chunks = Any[]
+    chunks = String[]
     length = 0
     c = peek(stream.input, length)
     while is_ns_ascii_letter(c) || isdigit(c) || in(c, "-;/?:@&=+\$,_.!~*\'()[]%")
@@ -1640,7 +1647,7 @@ function scan_tag_uri(stream::TokenStream, name::String, start_mark::Mark)
                            get_mark(stream)))
     end
 
-    string(chunks...)
+    join(chunks)
 end
 
 

@@ -4,34 +4,20 @@
 # ahead by maintaining a typically quite small buffer of a few characters.
 
 
-mutable struct BufferedInput
-    input::IO
+mutable struct BufferedInput{S<:IO}
+    input::S
     buffer::Vector{Char}
     offset::UInt64
     avail::UInt64
 
-    function BufferedInput(input::IO)
-        return new(input, Char[], 0, 0)
+    function BufferedInput(input::S) where {S<:IO}
+        return new{S}(input, Char[], 0, 0)
     end
 end
 
 # Read and buffer `n` more characters
 function buffer!(bi::BufferedInput, n::Integer)::Nothing
-    # `bi.input` is typed `IO`, so name the common concrete types to read each character
-    # with a static call; other streams pay one dynamic call per `buffer!`.
     input = bi.input
-    if input isa IOBuffer
-        buffer!(bi, input, n)
-    elseif input isa IOStream
-        buffer!(bi, input, n)
-    else
-        buffer!(bi, input, n)
-    end
-    bi.avail += n
-    nothing
-end
-
-function buffer!(bi::BufferedInput, input::IO, n::Integer)
     for i in (bi.offset + bi.avail) .+ (1:n)
         c = eof(input) ? '\0' : read(input, Char)
         if i ≤ length(bi.buffer)
@@ -40,7 +26,8 @@ function buffer!(bi::BufferedInput, input::IO, n::Integer)
             push!(bi.buffer, c)
         end
     end
-    return nothing
+    bi.avail += n
+    nothing
 end
 
 # Peek the character in the i-th position relative to the current position.

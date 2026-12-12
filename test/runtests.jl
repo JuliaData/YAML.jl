@@ -962,4 +962,45 @@ end
     @test YAML.load("- \"\"\n-\n- ~\n- trUE\n- True\n- 0x1f\n- é") == ["", nothing, nothing, "trUE", true, 31, "é"]
 end
 
+
+@testset "StaticConstructor" begin
+    static(s, args...) = YAML.load(s, YAML.StaticConstructor(args...))
+
+    s = "a: 1\nb: {c: x, d: [1.5, 2.5]}\ne: [1, two, null]\nf: 2001-12-14\ng: &g {h: 1}\ni: {<<: *g, j: 2}"
+    @test static(s) == YAML.load(s)
+    @test static(s) isa Dict{String,Any}
+    @test static(s)["b"] isa Dict{String,Any}
+    @test static("") === nothing
+    @test collect(YAML.load_all("a: 1\n---\na: 2", YAML.StaticConstructor())) == [Dict("a" => 1), Dict("a" => 2)]
+
+    @testset "sequence type of $s" for (s, T) in [
+        "[1, 2]" => Vector{Int},
+        "[1.0, 2.0]" => Vector{Float64},
+        "[true, false]" => Vector{Bool},
+        "[a, b]" => Vector{String},
+        "[{a: 1}, {b: 2}]" => Vector{Dict{String,Any}},
+        "[[1, 2], [3]]" => Vector{Vector{Int}},
+        "[[1.0], [2.0]]" => Vector{Vector{Float64}},
+        "[[a], [b]]" => Vector{Vector{String}},
+        "[1, 2.5]" => Vector{Any},
+        "[]" => Vector{Any},
+    ]
+        @test static(s) isa T
+        @test static(s) == YAML.load(s)
+    end
+
+    @test static("a: {b: 1}", Dict{Symbol,Any}) == Dict(:a => Dict(:b => 1))
+    @test static("1: a", Dict{Int,Any}) == Dict(1 => "a")
+    @test static("a: b", Dict{String,String}) isa Dict{String,String}
+    @test static("b: 1\na: 2", OrderedDict{String,Any}) isa OrderedDict{String,Any}
+
+    @test_throws YAML.ConstructorError static("1: a")
+    @test_throws YAML.ConstructorError static("a: 1", Dict{String,String})
+    @test_throws YAML.ConstructorError static("a: !custom 1")
+    @test_throws YAML.ConstructorError static("a: !!binary aGk=")
+    @test_throws YAML.ConstructorError static("a: !!int abc")
+    @test_throws YAML.ScannerError YAML.load(IOBuffer(encode("a: 1", "UTF-16LE")), YAML.StaticConstructor())
+    @test_throws ArgumentError YAML.StaticConstructor(Dict{Any,Any})
+end
+
 end  # module

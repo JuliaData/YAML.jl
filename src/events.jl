@@ -18,7 +18,7 @@ struct DocumentStartEvent <: Event
     start_mark::Mark
     end_mark::Mark
     explicit::Bool
-    version::Union{Tuple, Nothing}
+    version::Union{Tuple{Int, Int}, Nothing}
     tags::Union{Dict{String, String}, Nothing}
 
     function DocumentStartEvent(start_mark::Mark,end_mark::Mark,
@@ -48,7 +48,7 @@ struct ScalarEvent <: Event
     end_mark::Mark
     anchor::Union{String, Nothing}
     tag::Union{String, Nothing}
-    implicit::Tuple
+    implicit::Tuple{Bool, Bool}
     value::String
     style::Union{Char, Nothing}
 end

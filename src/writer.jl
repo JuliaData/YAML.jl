@@ -10,8 +10,12 @@
 Write some data (e.g. a dictionary or an array) to a YAML file.
 """
 function write_file(path::AbstractString, data::Any, prefix::AbstractString="")
-    open(path, "w") do io
+    # `open(f, path, "w")` makes a dynamic call on Julia 1.12, which JuliaC cannot trim.
+    io = open(path, "w")
+    try
         write(io, data, prefix)
+    finally
+        close(io)
     end
 end
 

@@ -21,8 +21,8 @@ function show(io::IO, error::ComposerError)
 end
 
 
-mutable struct Composer
-    input::EventStream
+mutable struct Composer{S<:IO}
+    input::EventStream{S}
     anchors::Dict{String, Node}
     resolver::Resolver
 end
@@ -50,7 +50,7 @@ function compose_document(composer::Composer)
 end
 
 function handle_event(event::AliasEvent, composer::Composer)
-    anchor = event.anchor
+    anchor = event.anchor::String
     forward!(composer.input)
     haskey(composer.anchors, anchor) || throw(ComposerError(
             nothing, nothing, "found undefined alias '$(anchor)'", event.start_mark))
@@ -60,36 +60,44 @@ end
 handle_error(event::Event, composer::Composer, anchor::Union{String, Nothing}) =
     anchor !== nothing && haskey(composer.anchors, anchor) && throw(ComposerError(
                 "found duplicate anchor '$(anchor)'; first occurance",
-                composer.anchors[anchor].start_mark, "second occurence",
+                start_mark(composer.anchors[anchor]), "second occurence",
                 event.start_mark))
 
 function handle_event(event::ScalarEvent, composer::Composer)
-    anchor = event.anchor
-    handle_error(event, composer, anchor)
-    compose_scalar_node(composer, anchor)
+    handle_error(event, composer, event.anchor)
+    compose_scalar_node(composer)
 end
 
 function handle_event(event::SequenceStartEvent, composer::Composer)
-    anchor = event.anchor
-    handle_error(event, composer, anchor)
-    compose_sequence_node(composer, anchor)
+    handle_error(event, composer, event.anchor)
+    compose_sequence_node(composer)
 end
 
 function handle_event(event::MappingStartEvent, composer::Composer)
-    anchor = event.anchor
-    handle_error(event, composer, anchor)
-    compose_mapping_node(composer, anchor)
+    handle_error(event, composer, event.anchor)
+    compose_mapping_node(composer)
 end
 
-handle_event(event::Event, composer::Composer) = nothing
-
-function compose_node(composer::Composer)
+# Name each event type, so the compiler resolves every call without dynamic dispatch.
+function compose_node(composer::Composer)::Node
     event = peek(composer.input)
-    handle_event(event, composer)
+    if event isa AliasEvent
+        handle_event(event, composer)
+    elseif event isa ScalarEvent
+        handle_event(event, composer)
+    elseif event isa SequenceStartEvent
+        handle_event(event, composer)
+    elseif event isa MappingStartEvent
+        handle_event(event, composer)
+    else
+        throw(ComposerError(nothing, nothing, "expected a node, but found the end of a collection or document",
+                            event === nothing ? nothing : event.start_mark::Mark))
+    end
 end
 
 
-function _compose_scalar_node(event::ScalarEvent, composer::Composer, anchor::Union{String, Nothing})
+function _compose_scalar_node(event::ScalarEvent, composer::Composer)
+    anchor = event.anchor
     tag = event.tag
     if tag === nothing || tag == "!"
         tag = resolve(composer.resolver, ScalarNode,
@@ -105,23 +113,18 @@ function _compose_scalar_node(event::ScalarEvent, composer::Composer, anchor::Un
     node
 end
 
-compose_scalar_node(composer::Composer, anchor::Union{String, Nothing}) =
-    _compose_scalar_node(forward!(composer.input), composer, anchor)
+compose_scalar_node(composer::Composer) =
+    _compose_scalar_node(forward!(composer.input)::ScalarEvent, composer)
 
-__compose_sequence_node(event::SequenceEndEvent, composer::Composer, node::Node) = false
-function __compose_sequence_node(event::Event, composer, node)
-    push!(node.value, compose_node(composer))
-    true
-end
-
-function _compose_sequence_node(start_event::SequenceStartEvent, composer::Composer, anchor::Union{String, Nothing})
+function _compose_sequence_node(start_event::SequenceStartEvent, composer::Composer)
+    anchor = start_event.anchor
     tag = start_event.tag
     if tag === nothing || tag == "!"
         tag = resolve(composer.resolver, SequenceNode,
                       nothing, start_event.implicit)
     end
 
-    node = SequenceNode(tag, Any[], start_event.start_mark, nothing,
+    node = SequenceNode(tag, Node[], start_event.start_mark, nothing,
                         start_event.flow_style)
     if anchor !== nothing
         composer.anchors[anchor] = node
@@ -129,50 +132,44 @@ function _compose_sequence_node(start_event::SequenceStartEvent, composer::Compo
 
     while true
         event = peek(composer.input)
-        event === nothing && break
-        __compose_sequence_node(event, composer, node) || break
+        (event === nothing || event isa SequenceEndEvent) && break
+        push!(node.value, compose_node(composer))
     end
 
-    end_event = forward!(composer.input)
+    end_event = forward!(composer.input)::SequenceEndEvent
     node.end_mark = end_event.end_mark
 
     node
 end
 
-compose_sequence_node(composer::Composer, anchor::Union{String, Nothing}) =
-    _compose_sequence_node(forward!(composer.input), composer, anchor)
+compose_sequence_node(composer::Composer) =
+    _compose_sequence_node(forward!(composer.input)::SequenceStartEvent, composer)
 
-__compose_mapping_node(event::MappingEndEvent, composer::Composer, node::Node) = false
-function __compose_mapping_node(event::Event, composer::Composer, node::Node)
-    item_key = compose_node(composer)
-    item_value = compose_node(composer)
-    push!(node.value, (item_key, item_value))
-    true
-end
-
-function _compose_mapping_node(start_event::MappingStartEvent, composer::Composer, anchor::Union{String, Nothing})
+function _compose_mapping_node(start_event::MappingStartEvent, composer::Composer)
+    anchor = start_event.anchor
     tag = start_event.tag
     if tag === nothing || tag == "!"
         tag = resolve(composer.resolver, MappingNode,
                       nothing, start_event.implicit)
     end
 
-    node = MappingNode(tag, Any[], start_event.start_mark, nothing,
+    node = MappingNode(tag, Tuple{Node, Node}[], start_event.start_mark, nothing,
                        start_event.flow_style)
     if anchor !== nothing
         composer.anchors[anchor] = node
     end
 
-    while true
-        event = peek(composer.input)
-        __compose_mapping_node(event, composer, node) || break
+    while !(peek(composer.input) isa MappingEndEvent)
+        item_key = compose_node(composer)
+        item_value = compose_node(composer)
+        push!(node.value, (item_key, item_value))
     end
 
-    end_event = forward!(composer.input)
+    end_event = forward!(composer.input)::MappingEndEvent
     node.end_mark = end_event.end_mark
 
     node
 end
 
-compose_mapping_node(composer::Composer, anchor::Union{String, Nothing}) =
-    _compose_mapping_node(forward!(composer.input), composer, anchor)
+compose_mapping_node(composer::Composer) =
+    _compose_mapping_node(forward!(composer.input)::MappingStartEvent, composer)

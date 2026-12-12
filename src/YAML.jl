@@ -45,6 +45,7 @@ include("nodes.jl")
 include("resolver.jl")
 include("composer.jl")
 include("constructor.jl")
+include("static_constructor.jl")
 include("writer.jl")
 
 const _constructor = Union{Nothing, Dict}
@@ -74,11 +75,11 @@ function load(tokenstream::TokenStream, constructor::Constructor)
     resolver = Resolver()
     eventstream = EventStream(tokenstream)
     node = compose(eventstream, resolver)
-    construct_document(constructor, node)
+    node isa MissingDocument ? node : construct_document(constructor, node)
 end
 
 load(input::IO, constructor::Constructor) =
-    missing_to_nothing(load(TokenStream(input), constructor))
+    missing_to_nothing(load(token_stream(input, constructor), constructor))
 
 load(ts::TokenStream, more_constructors::_constructor = nothing, multi_constructors::Dict = Dict(); dicttype::_dicttype = Dict{Any, Any}, constructorType::Function = SafeConstructor) =
     load(ts, constructorType(_patch_constructors(more_constructors, dicttype), multi_constructors))
@@ -97,14 +98,15 @@ missing_to_nothing(x) = x
 An iterator type to represent multiple YAML documents. You can retrieve each YAML document
 as a Julia object by iterating.
 """
-mutable struct YAMLDocIterator
-    input::IO
-    ts::TokenStream
-    constructor::Constructor
+mutable struct YAMLDocIterator{S<:IO,T<:TokenStream,C<:Constructor}
+    input::S
+    ts::T
+    constructor::C
     next_doc
 
-    function YAMLDocIterator(input::IO, constructor::Constructor)
-        it = new(input, TokenStream(input), constructor, nothing)
+    function YAMLDocIterator(input::S, constructor::C) where {S<:IO,C<:Constructor}
+        ts = token_stream(input, constructor)
+        it = new{S,typeof(ts),C}(input, ts, constructor, nothing)
         it.next_doc = eof(it.input) ? missing_document : load(it.ts, it.constructor)
         return it
     end
@@ -129,10 +131,10 @@ end
 # It's unknown how many documents will be found. By doing this,
 # functions like `collect` do not try to query the length of the
 # iterator.
-Base.IteratorSize(::Type{YAMLDocIterator}) = Base.SizeUnknown()
+Base.IteratorSize(::Type{<:YAMLDocIterator}) = Base.SizeUnknown()
 # Documents can be trees of elements or just single values, so don't promise
 # any particular type.
-Base.IteratorEltype(::Type{YAMLDocIterator}) = Base.EltypeUnknown()
+Base.IteratorEltype(::Type{<:YAMLDocIterator}) = Base.EltypeUnknown()
 
 """
     load_all(x::Union{AbstractString, IO}) -> YAMLDocIterator
@@ -154,7 +156,7 @@ load_all(input::AbstractString, args...; kwargs...) =
 Parse the YAML file `filename`, and return the first YAML document as a Julia object.
 """
 load_file(filename::AbstractString, args...; kwargs...) =
-    open(filename, "r") do input
+    open(filename) do input
         load(input, args...; kwargs...)
     end
 
@@ -166,7 +168,7 @@ The file contents are buffered in memory so the iterator remains usable after
 this function closes the file.
 """
 load_all_file(filename::AbstractString, args...; kwargs...) =
-    open(filename, "r") do f
+    open(filename) do f
         io = IOBuffer(read(f))
         load_all(io, args...; kwargs...)
     end

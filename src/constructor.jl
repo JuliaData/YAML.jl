@@ -22,26 +22,34 @@ function show(io::IO, error::ConstructorError)
 end
 
 
-mutable struct Constructor
-    constructed_objects::Dict{Node, Any}
-    recursive_objects::Set{Node}
+# `D` is `Nothing` when the functions in the tables construct the values. Otherwise it is the
+# dictionary type of a constructor made by `StaticConstructor`, which does not use the tables.
+mutable struct Constructor{D}
+    constructed_objects::IdDict{Node, Any}
+    recursive_objects::IdDict{Node, Nothing}
     yaml_constructors::Dict{Union{String, Nothing}, Function}
     yaml_multi_constructors::Dict{Union{String, Nothing}, Function}
 
     function Constructor(single_constructors = Dict(), multi_constructors = Dict())
-        new(Dict{Node, Any}(), Set{Node}(),
+        new{Nothing}(IdDict{Node, Any}(), IdDict{Node, Nothing}(),
             convert(Dict{Union{String, Nothing},Function}, single_constructors),
             convert(Dict{Union{String, Nothing},Function}, multi_constructors))
+    end
+
+    function Constructor{D}() where {D<:AbstractDict}
+        new{D}(IdDict{Node, Any}(), IdDict{Node, Nothing}(),
+            Dict{Union{String, Nothing},Function}(),
+            Dict{Union{String, Nothing},Function}())
     end
 end
 
 
-function add_constructor!(func::Function, constructor::Constructor, tag::Union{String, Nothing})
+function add_constructor!(func::Function, constructor::Constructor{Nothing}, tag::Union{String, Nothing})
     constructor.yaml_constructors[tag] = func
     constructor
 end
 
-function add_multi_constructor!(func::Function, constructor::Constructor, tag::Union{String, Nothing})
+function add_multi_constructor!(func::Function, constructor::Constructor{Nothing}, tag::Union{String, Nothing})
     constructor.yaml_multi_constructors[tag] = func
     constructor
 end
@@ -49,27 +57,39 @@ end
 Constructor(::Nothing) = Constructor(Dict{String,Function}())
 SafeConstructor(constructors::Dict = Dict(), multi_constructors::Dict = Dict()) = Constructor(merge(copy(default_yaml_constructors), constructors), multi_constructors)
 
-function construct_document(constructor::Constructor, node::Node)
+token_stream(input::IO, ::Constructor) = TokenStream(input)
+
+function construct_document(constructor::Constructor, @nospecialize(node::Node))
     data = construct_object(constructor, node)
     empty!(constructor.constructed_objects)
     empty!(constructor.recursive_objects)
     data
 end
 
-construct_document(::Constructor, ::MissingDocument) = missing_document
-
-function construct_object(constructor::Constructor, node::Node)
+function construct_object(constructor::Constructor, @nospecialize(node::Node))
     if haskey(constructor.constructed_objects, node)
         return constructor.constructed_objects[node]
     end
 
-    if in(node, constructor.recursive_objects)
+    if haskey(constructor.recursive_objects, node)
         throw(ConstructorError(nothing, nothing,
                                "found unconstructable recursive node",
-                               node.start_mark))
+                               start_mark(node)))
     end
 
-    push!(constructor.recursive_objects, node)
+    constructor.recursive_objects[node] = nothing
+    data = construct_tagged(constructor, node)
+
+    # TODO: Handle generators/iterators
+
+    constructor.constructed_objects[node] = data
+    delete!(constructor.recursive_objects, node)
+
+    data
+end
+
+# Construct the value of a node with the function that the tables hold for its tag.
+function construct_tagged(constructor::Constructor, node::Node)
     node_constructor = nothing
     tag_suffix = nothing
     if haskey(constructor.yaml_constructors, node.tag)
@@ -100,17 +120,10 @@ function construct_object(constructor::Constructor, node::Node)
     end
 
     if tag_suffix === nothing
-        data = node_constructor(constructor, node)
+        node_constructor(constructor, node)
     else
-        data = node_constructor(constructor, tag_suffix, node)
+        node_constructor(constructor, tag_suffix, node)
     end
-
-    # TODO: Handle generators/iterators
-
-    constructor.constructed_objects[node] = data
-    delete!(constructor.recursive_objects, node)
-
-    data
 end
 
 
@@ -137,23 +150,24 @@ end
 
 # Returns true if a merge tag was used and false otherwise.
 function flatten_mapping(node::MappingNode)
-    merge = []
+    merge = Tuple{Node, Node}[]
     index = 1
     while index <= length(node.value)
         key_node, value_node = node.value[index]
-        if key_node.tag == "tag:yaml.org,2002:merge"
+        key_tag = key_node.tag::String
+        if key_tag == "tag:yaml.org,2002:merge"
             node.value = node.value[setdiff(axes(node.value, 1), index)]
             if value_node isa MappingNode
                 flatten_mapping(value_node)
                 append!(merge, value_node.value)
             elseif value_node isa SequenceNode
-                submerge = []
+                submerge = Vector{Tuple{Node, Node}}[]
                 for subnode in value_node.value
                     if !(subnode isa MappingNode)
                         throw(ConstructorError("while constructing a mapping",
                                                node.start_mark,
                                                "expected a mapping node, but found $(typeof(subnode))",
-                                               subnode.start_mark))
+                                               start_mark(subnode)))
                     end
                     flatten_mapping(subnode)
                     push!(submerge, subnode.value)
@@ -162,8 +176,8 @@ function flatten_mapping(node::MappingNode)
                     end
                 end
             end
-        elseif key_node.tag == "tag:yaml.org,2002:value"
-            key_node.tag = "tag:yaml.org,2002:str"
+        elseif key_tag == "tag:yaml.org,2002:value"
+            setfield!(key_node, :tag, "tag:yaml.org,2002:str")
             index += 1
         else
             index += 1
@@ -302,10 +316,12 @@ end
 # Parse an integer as an Int, or as the first of Int64, Int128, and BigInt that holds it, as
 # Julia reads integer literals. GMP skips whitespace, so only digit text reaches BigInt.
 function parse_int(value::AbstractString, base::Int)
-    for T in (Int, Int64, Int128)
-        x = tryparse(T, value, base = base)
-        x === nothing || return x
-    end
+    x = tryparse(Int, value, base = base)
+    x === nothing || return x
+    x = tryparse(Int64, value, base = base)
+    x === nothing || return x
+    x = tryparse(Int128, value, base = base)
+    x === nothing || return x
     if occursin(r"^[-+]?[0-9a-f]+$", value)
         x = tryparse(BigInt, value, base = base)
         x === nothing || return x
@@ -407,11 +423,10 @@ function parse_timestamp(value::AbstractString)
 
         ms = 0
         if mat.captures[7] !== nothing
-            ms = mat.captures[7]
-            if length(ms) > 3
-                ms = ms[1:3]
+            for i in 1:3
+                digit = i <= length(mat.captures[7]) ? mat.captures[7][i] - '0' : 0
+                ms = 10ms + digit
             end
-            ms = parse(Int, string(ms, repeat("0", 3 - length(ms))))
         end
 
         delta_hr = 0
